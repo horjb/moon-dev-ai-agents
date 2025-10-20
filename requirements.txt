@@ -34,6 +34,8 @@ pandas>=2.0.0
 # Updated by Moon Dev's AI Assistant on arXiv downloader project
 tqdm>=4.66.0
 
+pydantic>=1.10
+
 backtesting>=0.3.3
 ta-lib>=0.4.0
 PyPDF2>=3.0.0

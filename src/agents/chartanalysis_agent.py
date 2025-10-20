@@ -1,437 +1,572 @@
-"""
-📊 Moon Dev's Chart Analysis Agent
-Built with love by Moon Dev 🌙
+"""Market Cipher B vision analysis utilities."""
 
-Chuck the Chart Agent generates and analyzes trading charts using AI vision capabilities.
-"""
+from __future__ import annotations
 
-import os
-import pandas as pd
-import numpy as np
-import mplfinance as mpf
-import matplotlib.pyplot as plt
-from datetime import datetime, timedelta
-from pathlib import Path
-import time
-from dotenv import load_dotenv
-import anthropic
-import openai
-from src import nice_funcs as n
-from src import nice_funcs_hl as hl
-from src.agents.base_agent import BaseAgent
-import traceback
 import base64
-from io import BytesIO
-import re
+import json
+import os
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, Iterable, Mapping, Optional, Union
 
-# Get the project root directory
-PROJECT_ROOT = Path(__file__).parent.parent.parent
+try:
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover
+    def load_dotenv(*_args, **_kwargs):  # type: ignore
+        """Fallback loader when python-dotenv is unavailable."""
 
-# Configuration
-CHECK_INTERVAL_MINUTES = 10  # 3 hours and 53 minutes
-TIMEFRAMES = ['15m']#['15m', '1h', '4h', '1d']  # Multiple timeframes to analyze
-LOOKBACK_BARS = 100  # Number of candles to analyze
+        return False
+from pydantic import BaseModel, Field
 
-# Trading Pairs to Monitor
-SYMBOLS = ["BTC", "FARTCOIN"]  # Add or modify symbols here
+from src.models import model_factory
 
-# Chart Settings
-CHART_STYLE = 'charles'  # mplfinance style
-VOLUME_PANEL = True  # Show volume panel
-INDICATORS = ['SMA20', 'SMA50', 'SMA200', 'RSI', 'MACD']  # Technical indicators to display
+try:
+    from typing import Literal
+except ImportError:  # pragma: no cover
+    from typing_extensions import Literal
 
-# AI Settings - Override config.py if set
-from src import config
 
-# Only set these if you want to override config.py settings
-AI_MODEL = False  # Set to model name to override config.AI_MODEL
-AI_TEMPERATURE = 0  # Set > 0 to override config.AI_TEMPERATURE 
-AI_MAX_TOKENS = 0  # Set > 0 to override config.AI_MAX_TOKENS
+# ---------------------------------------------------------------------------
+# Data models
+# ---------------------------------------------------------------------------
 
-# Voice settings
-VOICE_MODEL = "tts-1"
-VOICE_NAME = "shimmer" # Options: alloy, echo, fable, onyx, nova, shimmer
-VOICE_SPEED = 1.0
 
-# AI Analysis Prompt
-CHART_ANALYSIS_PROMPT = """You must respond in exactly 3 lines:
-Line 1: Only write BUY, SELL, or NOTHING
-Line 2: One short reason why
-Line 3: Only write "Confidence: X%" where X is 0-100
+class Peaks(BaseModel):
+    """Relative highs (peaks) for Market Cipher momentum waves."""
 
-Analyze the chart data for {symbol} {timeframe}:
+    prev: float = Field(0.0, description="Previous relative peak value")
+    last: float = Field(0.0, description="Most recent relative peak value")
 
-{chart_data}
 
-Remember:
-- Look for confluence between multiple indicators
-- Volume should confirm price action
-- Consider the timeframe context
-"""
+class Troughs(BaseModel):
+    """Relative lows (troughs) for Market Cipher momentum waves."""
 
-class ChartAnalysisAgent(BaseAgent):
-    """Chuck the Chart Analysis Agent 📊"""
-    
-    def __init__(self):
-        """Initialize Chuck the Chart Agent"""
-        super().__init__('chartanalysis')
-        
-        # Set up directories
-        self.charts_dir = PROJECT_ROOT / "src" / "data" / "charts"
-        self.audio_dir = PROJECT_ROOT / "src" / "audio"
-        self.charts_dir.mkdir(parents=True, exist_ok=True)
-        self.audio_dir.mkdir(parents=True, exist_ok=True)
-        
-        # Load environment variables
-        load_dotenv()
-        
-        # Initialize API clients
-        openai_key = os.getenv("OPENAI_KEY")
-        anthropic_key = os.getenv("ANTHROPIC_KEY")
-        
-        if not openai_key or not anthropic_key:
-            raise ValueError("🚨 API keys not found in environment variables!")
-            
-        self.openai_client = openai.OpenAI(api_key=openai_key)  # For TTS only
-        self.client = anthropic.Anthropic(api_key=anthropic_key)
-        
-        # Set AI parameters - use config values unless overridden
-        self.ai_model = AI_MODEL if AI_MODEL else config.AI_MODEL
-        self.ai_temperature = AI_TEMPERATURE if AI_TEMPERATURE > 0 else config.AI_TEMPERATURE
-        self.ai_max_tokens = AI_MAX_TOKENS if AI_MAX_TOKENS > 0 else config.AI_MAX_TOKENS
-        
-        print("📊 Chuck the Chart Agent initialized!")
-        print(f"🤖 Using AI Model: {self.ai_model}")
-        if AI_MODEL or AI_TEMPERATURE > 0 or AI_MAX_TOKENS > 0:
-            print("⚠️ Note: Using some override settings instead of config.py defaults")
-        print(f"🎯 Analyzing {len(TIMEFRAMES)} timeframes: {', '.join(TIMEFRAMES)}")
-        print(f"📈 Using indicators: {', '.join(INDICATORS)}")
-        
-    def _generate_chart(self, symbol, timeframe, data):
-        """Generate a chart using mplfinance"""
+    prev: float = Field(0.0, description="Previous relative trough value")
+    last: float = Field(0.0, description="Most recent relative trough value")
+
+
+class Momentum(BaseModel):
+    """Momentum wave state derived from Market Cipher B."""
+
+    state: Literal["rising", "falling", "flat", "none"] = Field(
+        "none", description="Current slope of the momentum wave"
+    )
+    extreme_touch: Literal["above_+60", "below_-60", "none"] = Field(
+        "none", description="Whether the wave touched ±60 recently"
+    )
+    trigger_dot: Literal["buy", "sell", "none"] = Field(
+        "none", description="Last printed trigger dot direction"
+    )
+    peaks: Peaks = Field(default_factory=Peaks, description="Momentum peaks")
+    troughs: Troughs = Field(default_factory=Troughs, description="Momentum troughs")
+
+
+class MoneyFlow(BaseModel):
+    """Money flow bar analysis."""
+
+    color: Literal["green", "red", "none"] = Field(
+        "none", description="Dominant color of the money flow bars"
+    )
+    slope: Literal["rising", "falling", "flat", "none"] = Field(
+        "none", description="Slope direction of the money flow"
+    )
+
+
+class VWAP(BaseModel):
+    """VWAP wave relative to the zero line."""
+
+    pos: Literal["above", "below", "near_zero", "none"] = Field(
+        "none", description="VWAP position vs. the zero line"
+    )
+    slope: Literal["up", "down", "flat", "none"] = Field(
+        "none", description="VWAP slope direction"
+    )
+
+
+class ChartAnalysis(BaseModel):
+    """Structured Market Cipher B interpretation returned by the vision model."""
+
+    interval: Literal["15m", "1h", "4h", "1d"]
+    money_flow: MoneyFlow
+    vwap: VWAP
+    momentum: Momentum
+    price_structure: Literal["HH", "HL", "LH", "LL", "sideways", "none"]
+    divergence: Literal["bullish", "bearish", "none"]
+    div_strength: Literal["weak", "medium", "strong", "none"]
+    bar_bias: Literal["green", "red", "mixed", "none"]
+    captured_at: Optional[datetime] = Field(
+        default=None,
+        description="Timestamp of the screenshot capture in ISO format",
+    )
+
+    class Config:
+        """Pydantic configuration."""
+
+        allow_population_by_field_name = True
+
+    def has_unknown_fields(self) -> bool:
+        """Return ``True`` if any categorical field is unknown or empty."""
+
+        categorical_values = [
+            self.money_flow.color,
+            self.money_flow.slope,
+            self.vwap.pos,
+            self.vwap.slope,
+            self.momentum.state,
+            self.momentum.extreme_touch,
+            self.momentum.trigger_dot,
+            self.price_structure,
+            self.divergence,
+            self.div_strength,
+            self.bar_bias,
+        ]
+        return any(value in {"none", ""} for value in categorical_values)
+
+    @classmethod
+    def from_response(
+        cls,
+        raw: Union[str, Mapping[str, Any], "ChartAnalysis"],
+        interval_hint: Optional[str] = None,
+    ) -> "ChartAnalysis":
+        """Create an instance from raw JSON text or mapping."""
+
+        if isinstance(raw, ChartAnalysis):
+            return raw
+
+        payload: Mapping[str, Any]
+        if isinstance(raw, Mapping):
+            payload = raw
+        else:
+            payload = _parse_json_payload(raw)
+
+        normalized = _normalize_payload(payload, interval_hint=interval_hint)
+        return cls(**normalized)
+
+
+# ---------------------------------------------------------------------------
+# Prompt template
+# ---------------------------------------------------------------------------
+
+VISION_PROMPT_TEMPLATE = """You are an expert Market Cipher B analyst.
+Inspect the provided screenshot and describe each component strictly as JSON.
+
+Money Flow:
+- Identify the dominant colour of the lower histogram (green = inflow, red = outflow).
+- Determine its short-term slope over the last 5-10 bars (rising, falling, or flat).
+
+VWAP Wave:
+- This is the yellow line near the zero baseline. Report if it is above, below, or hugging the zero line.
+- Determine its slope direction (up, down, or flat) based on the latest curvature.
+
+Momentum Waves (blue) and Trigger Dots:
+- State whether the active momentum wave is rising, falling, or flat.
+- Report if the wave recently touched above +60 or below -60.
+- Detect the last trigger dot colour (green = buy, red = sell) near the latest candle.
+- Estimate the last two relative peaks and troughs of the blue wave on a -100 .. +100 scale.
+
+Price Structure:
+- Determine the most recent swing structure: HH (higher high), HL, LH, LL, or sideways consolidation.
+
+Divergence:
+- Compare the last two price swings versus the corresponding momentum peaks/troughs.
+  * Bearish: price makes a higher high while momentum makes a lower high.
+  * Bullish: price makes a lower low while momentum makes a higher low.
+- Provide divergence strength as weak, medium, or strong.
+
+Bar Bias:
+- Inspect the lower bar section and determine if the last 20 bars are mostly green, red, or mixed.
+
+Return only valid JSON matching this schema:
+{
+  "interval": "15m|1h|4h|1d",
+  "money_flow": {"color": "green|red", "slope": "rising|falling|flat"},
+  "vwap": {"pos": "above|below|near_zero", "slope": "up|down|flat"},
+  "momentum": {
+    "state": "rising|falling|flat",
+    "extreme_touch": "above_+60|below_-60|none",
+    "trigger_dot": "buy|sell|none",
+    "peaks": {"prev": "float", "last": "float"},
+    "troughs": {"prev": "float", "last": "float"}
+  },
+  "price_structure": "HH|HL|LH|LL|sideways",
+  "divergence": "bullish|bearish|none",
+  "div_strength": "weak|medium|strong",
+  "bar_bias": "green|red|mixed"
+}
+If anything is unclear, choose the closest option and keep the structure valid."""
+
+
+# ---------------------------------------------------------------------------
+# Vision call helpers
+# ---------------------------------------------------------------------------
+
+_MODEL_FACTORY: Optional[model_factory.ModelFactory] = None
+
+
+def _get_model_factory() -> model_factory.ModelFactory:
+    """Return a cached :class:`ModelFactory` instance."""
+
+    global _MODEL_FACTORY
+    if _MODEL_FACTORY is None:
+        _MODEL_FACTORY = model_factory.ModelFactory()
+    return _MODEL_FACTORY
+
+
+def _parse_json_payload(raw: str) -> Mapping[str, Any]:
+    """Parse JSON from a raw LLM response, tolerating code fences."""
+
+    text = raw.strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[-1]
+        if text.endswith("```"):
+            text = text.rsplit("```", 1)[0]
+    return json.loads(text)
+
+
+def _normalize_literal(value: Any, allowed: Iterable[str], default: str) -> str:
+    """Normalize string literals and fall back to ``default`` when needed."""
+
+    if isinstance(value, str):
+        sanitized = value.strip().lower().replace(" ", "_")
+        if sanitized in allowed:
+            return sanitized
+    return default
+
+
+def _normalize_price_structure(value: Any, default: str) -> str:
+    """Normalize price structure values to uppercase choices."""
+
+    if isinstance(value, str):
+        sanitized = value.strip().upper()
+        if sanitized in {"HH", "HL", "LH", "LL", "SIDEWAYS"}:
+            return sanitized if sanitized != "SIDEWAYS" else "sideways"
+    return default
+
+
+def _normalize_payload(
+    payload: Mapping[str, Any], interval_hint: Optional[str]
+) -> Dict[str, Any]:
+    """Create a normalized payload ready for :class:`ChartAnalysis`."""
+
+    interval_value = payload.get("interval") or interval_hint or "15m"
+    interval = _normalize_literal(
+        interval_value,
+        {"15m", "1h", "4h", "1d"},
+        "15m",
+    )
+
+    money_flow = payload.get("money_flow", {}) or {}
+    vwap = payload.get("vwap", {}) or {}
+    momentum = payload.get("momentum", {}) or {}
+
+    peaks = momentum.get("peaks", {}) or {}
+    troughs = momentum.get("troughs", {}) or {}
+
+    captured_at_raw = payload.get("captured_at") or payload.get("timestamp")
+    captured_at = None
+    if isinstance(captured_at_raw, str):
         try:
-            # Prepare data
-            df = data.copy()
-            df.index = pd.to_datetime(df.index)
-            
-            # Check if data is valid
-            if df.empty:
-                print("❌ No data available for chart generation")
-                return None
-                
-            # Calculate indicators
-            if 'SMA20' in INDICATORS:
-                df['SMA20'] = df['close'].rolling(window=20).mean()
-            if 'SMA50' in INDICATORS:
-                df['SMA50'] = df['close'].rolling(window=50).mean()
-            if 'SMA200' in INDICATORS:
-                df['SMA200'] = df['close'].rolling(window=200).mean()
-            
-            # Create addplot for indicators
-            ap = []
-            colors = ['blue', 'orange', 'purple']
-            for i, sma in enumerate(['SMA20', 'SMA50', 'SMA200']):
-                if sma in INDICATORS and sma in df.columns and not df[sma].isna().all():
-                    ap.append(mpf.make_addplot(df[sma], color=colors[i]))
-            
-            # Save chart
-            filename = f"{symbol}_{timeframe}_{int(time.time())}.png"
-            chart_path = self.charts_dir / filename
-            
-            # Create the chart
-            mpf.plot(df,
-                    type='candle',
-                    style=CHART_STYLE,
-                    volume=VOLUME_PANEL,
-                    addplot=ap if ap else None,
-                    title=f"\n{symbol} {timeframe} Chart Analysis by Moon Dev 🌙",
-                    savefig=chart_path)
-            
-            return chart_path
-            
-        except Exception as e:
-            print(f"❌ Error generating chart: {str(e)}")
-            traceback.print_exc()
-            return None
-            
-    def _analyze_chart(self, symbol, timeframe, data):
-        """Analyze chart data using Claude"""
-        try:
-            # Format the chart data
-            chart_data = (
-                f"Recent price action (last 5 candles):\n{data.tail(5).to_string()}\n\n"
-                f"Technical Indicators:\n"
-                f"- SMA20: {data['SMA20'].iloc[-1]:.2f}\n"
-                f"- SMA50: {data['SMA50'].iloc[-1]:.2f}\n"
-                f"- SMA200: {data['SMA200'].iloc[-1] if not pd.isna(data['SMA200'].iloc[-1]) else 'Not enough data'}\n"
-                f"Current price: {data['close'].iloc[-1]:.2f}\n"
-                f"24h High: {data['high'].max():.2f}\n"
-                f"24h Low: {data['low'].min():.2f}\n"
-                f"Volume trend: {'Increasing' if data['volume'].iloc[-1] > data['volume'].mean() else 'Decreasing'}"
-            )
-            
-            # Prepare the context
-            context = CHART_ANALYSIS_PROMPT.format(
-                symbol=symbol,
-                timeframe=timeframe,
-                chart_data=chart_data
-            )
-            
-            print(f"\n🤖 Analyzing {symbol} with AI...")
-            
-            # Get AI analysis using instance settings
-            message = self.client.messages.create(
-                model=self.ai_model,
-                max_tokens=self.ai_max_tokens,
-                temperature=self.ai_temperature,
-                messages=[{
-                    "role": "user",
-                    "content": context
-                }]
-            )
-            
-            if not message or not message.content:
-                print("❌ No response from AI")
-                return None
-                
-            # Debug: Print raw response
-            print("\n🔍 Raw response:")
-            print(repr(message.content))
-            
-            # Get the raw content and convert to string
-            content = str(message.content)
-            
-            # Clean up TextBlock formatting - new format handling
-            if 'TextBlock' in content:
-                # Extract just the text content between quotes
-                match = re.search(r"text='([^']*)'", content, re.IGNORECASE)
-                if match:
-                    content = match.group(1)
-            
-            # Clean up any remaining formatting
-            content = content.replace('\\n', '\n')
-            content = content.strip('[]')
-            
-            # Split into lines and clean each line
-            lines = [line.strip() for line in content.split('\n') if line.strip()]
-            
-            if not lines:
-                print("❌ Empty response from AI")
-                return None
-            
-            # First line should be the action
-            action = lines[0].strip().upper()
-            if action not in ['BUY', 'SELL', 'NOTHING']:
-                print(f"⚠️ Invalid action: {action}")
-                return None
-            
-            # Rest is analysis
-            analysis = lines[1] if len(lines) > 1 else ""
-            
-            # Extract confidence from third line
-            confidence = 50  # Default confidence
-            if len(lines) > 2:
-                try:
-                    matches = re.findall(r'(\d+)%', lines[2])
-                    if matches:
-                        confidence = int(matches[0])
-                except:
-                    print("⚠️ Could not parse confidence, using default")
-            
-            # Determine direction based on action
-            if action == 'BUY':
-                direction = 'BULLISH'
-            elif action == 'SELL':
-                direction = 'BEARISH'
-            else:
-                direction = 'SIDEWAYS'
-            
-            return {
-                'direction': direction,
-                'analysis': analysis,
-                'action': action,
-                'confidence': confidence
+            captured_at = datetime.fromisoformat(captured_at_raw)
+        except ValueError:
+            captured_at = None
+    elif isinstance(captured_at_raw, datetime):
+        captured_at = captured_at_raw
+
+    normalized: Dict[str, Any] = {
+        "interval": interval,
+        "money_flow": {
+            "color": _normalize_literal(money_flow.get("color"), {"green", "red"}, "none"),
+            "slope": _normalize_literal(
+                money_flow.get("slope"), {"rising", "falling", "flat"}, "none"
+            ),
+        },
+        "vwap": {
+            "pos": _normalize_literal(
+                vwap.get("pos"), {"above", "below", "near_zero"}, "none"
+            ),
+            "slope": _normalize_literal(
+                vwap.get("slope"), {"up", "down", "flat"}, "none"
+            ),
+        },
+        "momentum": {
+            "state": _normalize_literal(
+                momentum.get("state"), {"rising", "falling", "flat"}, "none"
+            ),
+            "extreme_touch": _normalize_literal(
+                momentum.get("extreme_touch"), {"above_+60", "below_-60", "none"}, "none"
+            ),
+            "trigger_dot": _normalize_literal(
+                momentum.get("trigger_dot"), {"buy", "sell", "none"}, "none"
+            ),
+            "peaks": {
+                "prev": _safe_float(peaks.get("prev")),
+                "last": _safe_float(peaks.get("last")),
+            },
+            "troughs": {
+                "prev": _safe_float(troughs.get("prev")),
+                "last": _safe_float(troughs.get("last")),
+            },
+        },
+        "price_structure": _normalize_price_structure(
+            payload.get("price_structure"), "none"
+        ),
+        "divergence": _normalize_literal(
+            payload.get("divergence"), {"bullish", "bearish", "none"}, "none"
+        ),
+        "div_strength": _normalize_literal(
+            payload.get("div_strength"), {"weak", "medium", "strong"}, "none"
+        ),
+        "bar_bias": _normalize_literal(
+            payload.get("bar_bias"), {"green", "red", "mixed"}, "none"
+        ),
+        "captured_at": captured_at,
+    }
+    return normalized
+
+
+def _safe_float(value: Any) -> float:
+    """Return a float value, defaulting to ``0.0`` when parsing fails."""
+
+    try:
+        if value is None:
+            return 0.0
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _resolve_image_path(path: Optional[str]) -> Path:
+    """Resolve an image path either from argument or ``SCREENSHOT_DIR``."""
+
+    if path:
+        return Path(path).expanduser().resolve()
+
+    load_dotenv()
+    base_dir = os.getenv("SCREENSHOT_DIR")
+    if not base_dir:
+        raise FileNotFoundError("SCREENSHOT_DIR not set and no image path provided")
+
+    directory = Path(base_dir).expanduser().resolve()
+    if not directory.exists():
+        raise FileNotFoundError(f"Screenshot directory does not exist: {directory}")
+
+    candidates = sorted(
+        directory.glob("*.png"),
+        key=lambda item: item.stat().st_mtime,
+        reverse=True,
+    )
+    if not candidates:
+        raise FileNotFoundError(f"No PNG screenshots found in {directory}")
+    return candidates[0]
+
+
+def _build_vision_prompt(interval: Optional[str]) -> str:
+    """Return the formatted prompt string for the requested interval."""
+
+    if interval and interval in {"15m", "1h", "4h", "1d"}:
+        return f"Interval: {interval}\n\n{VISION_PROMPT_TEMPLATE}"
+    return VISION_PROMPT_TEMPLATE
+
+
+def _call_openai_vision(model, prompt: str, image_bytes: bytes) -> str:
+    """Call the OpenAI vision API via the repository's model abstraction."""
+
+    client = getattr(model, "client", None)
+    model_name = getattr(model, "model_name", "gpt-4o")
+    if client is None:
+        raise RuntimeError("OpenAI client not initialized")
+
+    image_base64 = base64.b64encode(image_bytes).decode("ascii")
+
+    response = client.responses.create(
+        model=model_name,
+        input=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": prompt},
+                    {
+                        "type": "input_image",
+                        "image_url": f"data:image/png;base64,{image_base64}",
+                    },
+                ],
             }
-            
-        except Exception as e:
-            print(f"❌ Error in chart analysis: {str(e)}")
-            traceback.print_exc()
-            return None
-            
-    def _format_announcement(self, symbol, timeframe, analysis):
-        """Format analysis into speech-friendly message"""
-        try:
-            if not analysis:
-                return None
-                
-            # Convert timeframe to speech-friendly format
-            friendly_timeframe = timeframe.replace('m', ' minute').replace('h', ' hour').replace('d', ' day')
-                
-            message = (
-                f"hi, Moon Dev seven seven seven! Chart analysis for {symbol} on the {friendly_timeframe} timeframe! "
-                f"The trend is {analysis['direction']}. {analysis['analysis']} "
-                f"AI suggests to {analysis['action']} with {analysis['confidence']}% confidence! "
-            )
-            
-            return message
-            
-        except Exception as e:
-            print(f"❌ Error formatting announcement: {str(e)}")
-            return None
-            
-    def _announce(self, message):
-        """Announce message using OpenAI TTS"""
-        if not message:
-            return
-            
-        try:
-            print(f"\n📢 Announcing: {message}")
-            
-            # Generate speech
-            response = self.openai_client.audio.speech.create(
-                model=VOICE_MODEL,
-                voice=VOICE_NAME,
-                input=message,
-                speed=VOICE_SPEED
-            )
-            
-            # Save audio file
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            audio_file = self.audio_dir / f"chart_alert_{timestamp}.mp3"
-            
-            response.stream_to_file(str(audio_file))
-            
-            # Play audio
-            os.system(f"afplay {audio_file}")
-            
-        except Exception as e:
-            print(f"❌ Error in announcement: {str(e)}")
-            
-    def analyze_symbol(self, symbol, timeframe):
-        """Analyze a single symbol on a specific timeframe"""
-        try:
-            # Get market data
-            data = hl.get_data(
-                symbol=symbol,
-                timeframe=timeframe,
-                bars=LOOKBACK_BARS,
-                add_indicators=True
-            )
-            
-            if data is None or data.empty:
-                print(f"❌ No data available for {symbol} {timeframe}")
-                return
-                
-            # Calculate additional indicators
-            if 'SMA20' not in data.columns:
-                data['SMA20'] = data['close'].rolling(window=20).mean()
-            if 'SMA50' not in data.columns:
-                data['SMA50'] = data['close'].rolling(window=50).mean()
-            if 'SMA200' not in data.columns:
-                data['SMA200'] = data['close'].rolling(window=200).mean()
-            
-            # Generate and save chart first
-            print(f"\n📊 Generating chart for {symbol} {timeframe}...")
-            chart_path = self._generate_chart(symbol, timeframe, data)
-            if chart_path:
-                print(f"📈 Chart saved to: {chart_path}")
-            
-            # Debug print the chart data
-            print("\n" + "╔" + "═" * 60 + "╗")
-            print(f"║    🌙 Chart Data for {symbol} {timeframe} - Last 5 Candles    ║")
-            print("╠" + "═" * 60 + "╣")
-            print(f"║ Time │ Open │ High │ Low │ Close │ Volume │")
-            print("╟" + "─" * 60 + "╢")
-            
-            # Print last 5 candles with proper timestamp formatting
-            last_5 = data.tail(5)
-            last_5.index = pd.to_datetime(last_5.index)
-            for idx, row in last_5.iterrows():
-                time_str = idx.strftime('%Y-%m-%d %H:%M')  # Include date and time
-                print(f"║ {time_str} │ {row['open']:.2f} │ {row['high']:.2f} │ {row['low']:.2f} │ {row['close']:.2f} │ {row['volume']:.0f} │")
-            
-            print("\n║ Technical Indicators:")
-            print(f"║ SMA20: {data['SMA20'].iloc[-1]:.2f}")
-            print(f"║ SMA50: {data['SMA50'].iloc[-1]:.2f}")
-            print(f"║ SMA200: {data['SMA200'].iloc[-1] if not pd.isna(data['SMA200'].iloc[-1]) else 'Not enough data'}")
-            print(f"║ 24h High: {data['high'].max():.2f}")
-            print(f"║ 24h Low: {data['low'].min():.2f}")
-            print(f"║ Volume Trend: {'Increasing' if data['volume'].iloc[-1] > data['volume'].mean() else 'Decreasing'}")
-            print("╚" + "═" * 60 + "╝")
-                
-            # Analyze with AI
-            print(f"\n🔍 Analyzing {symbol} {timeframe}...")
-            analysis = self._analyze_chart(symbol, timeframe, data)
-            
-            if analysis and all(k in analysis for k in ['direction', 'analysis', 'action', 'confidence']):
-                # Format and announce
-                message = self._format_announcement(symbol, timeframe, analysis)
-                if message:
-                    self._announce(message)
-                    
-                # Print analysis in a nice box
-                print("\n" + "╔" + "═" * 50 + "╗")
-                print(f"║    🌙 Moon Dev's Chart Analysis - {symbol} {timeframe}   ║")
-                print("╠" + "═" * 50 + "╣")
-                print(f"║  Direction: {analysis['direction']:<41} ║")
-                print(f"║  Action: {analysis['action']:<44} ║")
-                print(f"║  Confidence: {analysis['confidence']}%{' ' * 37}║")
-                print("╟" + "─" * 50 + "╢")
-                print(f"║  Analysis: {analysis['analysis']:<41} ║")
-                print("╚" + "═" * 50 + "╝")
-            else:
-                print("❌ Invalid analysis result")
-            
-        except Exception as e:
-            print(f"❌ Error analyzing {symbol} {timeframe}: {str(e)}")
-            traceback.print_exc()
-            
-    def _cleanup_old_charts(self):
-        """Remove all existing charts from the charts directory"""
-        try:
-            for chart in self.charts_dir.glob("*.png"):
-                chart.unlink()
-            print("🧹 Cleaned up old charts")
-        except Exception as e:
-            print(f"⚠️ Error cleaning up charts: {str(e)}")
+        ],
+        max_output_tokens=800,
+    )
 
-    def run_monitoring_cycle(self):
-        """Run one monitoring cycle"""
-        try:
-            # Clean up old charts before starting new cycle
-            self._cleanup_old_charts()
-            
-            for symbol in SYMBOLS:
-                for timeframe in TIMEFRAMES:
-                    self.analyze_symbol(symbol, timeframe)
-                    time.sleep(2)  # Small delay between analyses
-                    
-        except Exception as e:
-            print(f"❌ Error in monitoring cycle: {str(e)}")
-            
-    def run(self):
-        """Run the chart analysis monitor continuously"""
-        print("\n🚀 Starting chart analysis monitoring...")
-        
-        while True:
-            try:
-                self.run_monitoring_cycle()
-                print(f"\n💤 Sleeping for {CHECK_INTERVAL_MINUTES} minutes...")
-                time.sleep(CHECK_INTERVAL_MINUTES * 60)
-                
-            except KeyboardInterrupt:
-                print("\n👋 Chuck the Chart Agent shutting down gracefully...")
-                break
-            except Exception as e:
-                print(f"❌ Error in main loop: {str(e)}")
-                time.sleep(60)  # Sleep for a minute before retrying
+    text = getattr(response, "output_text", None)
+    if text:
+        return text
 
-if __name__ == "__main__":
-    # Create and run the agent
-    print("\n🌙 Moon Dev's Chart Analysis Agent Starting Up...")
-    print("👋 Hey! I'm Chuck, your friendly chart analysis agent! 📊")
-    print(f"🎯 Monitoring {len(SYMBOLS)} symbols: {', '.join(SYMBOLS)}")
-    agent = ChartAnalysisAgent()
-    
-    # Run the continuous monitoring cycle
-    agent.run()
+    if hasattr(response, "output"):
+        parts = []
+        for item in getattr(response, "output", []):
+            content = getattr(item, "content", [])
+            for chunk in content:
+                text_part = getattr(chunk, "text", None)
+                if text_part:
+                    parts.append(text_part)
+        if parts:
+            return "".join(parts)
+
+    raise RuntimeError("OpenAI response did not contain text output")
+
+
+def _call_claude_vision(model, prompt: str, image_bytes: bytes) -> str:
+    """Call Anthropic Claude vision endpoint using the shared client."""
+
+    client = getattr(model, "client", None)
+    model_name = getattr(model, "model_name", "claude-3-5-haiku-latest")
+    if client is None:
+        raise RuntimeError("Claude client not initialized")
+
+    image_base64 = base64.b64encode(image_bytes).decode("ascii")
+
+    response = client.messages.create(
+        model=model_name,
+        max_tokens=800,
+        temperature=0.1,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": image_base64,
+                        },
+                    },
+                ],
+            }
+        ],
+    )
+
+    if response.content:
+        for block in response.content:
+            text = getattr(block, "text", None)
+            if text:
+                return text
+    raise RuntimeError("Claude vision response did not contain text output")
+
+
+def _call_vision_model(
+    image_path: Path,
+    prompt: str,
+    model_type: Optional[str] = None,
+    model_name: Optional[str] = None,
+) -> str:
+    """Invoke the configured vision model and return the raw response text."""
+
+    factory = _get_model_factory()
+
+    env_pref = os.getenv("VISION_MODEL_PREFERENCE", "")
+    candidates: list[str] = [item.strip() for item in env_pref.split(",") if item.strip()]
+
+    if model_type:
+        candidates.insert(0, model_type)
+
+    for default in ("openai", "claude", "groq", "xai"):
+        if default not in candidates:
+            candidates.append(default)
+
+    tried: set[str] = set()
+    image_bytes = image_path.read_bytes()
+
+    for candidate in candidates:
+        if candidate in tried:
+            continue
+        tried.add(candidate)
+        model = factory.get_model(candidate, model_name=model_name if candidate == model_type else None)
+        if not model:
+            continue
+
+        try:
+            if candidate == "openai":
+                return _call_openai_vision(model, prompt, image_bytes)
+            if candidate == "claude":
+                return _call_claude_vision(model, prompt, image_bytes)
+        except Exception:
+            continue
+
+    raise RuntimeError("No vision model could generate a response")
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+def analyze_chart_image(
+    path: Optional[str] = None,
+    interval: Optional[str] = None,
+    model_type: Optional[str] = None,
+    model_name: Optional[str] = None,
+) -> ChartAnalysis:
+    """Analyze a Market Cipher screenshot and return structured signals."""
+
+    load_dotenv()
+    image_path = _resolve_image_path(path)
+    prompt = _build_vision_prompt(interval)
+    raw_response = _call_vision_model(
+        image_path,
+        prompt,
+        model_type=model_type,
+        model_name=model_name,
+    )
+    return ChartAnalysis.from_response(raw_response, interval_hint=interval)
+
+
+class ChartAnalysisAgent:
+    """Compatibility wrapper around :func:`analyze_chart_image`."""
+
+    def __init__(self, screenshot_dir: Optional[Union[str, Path]] = None) -> None:
+        """Create a new agent instance."""
+
+        load_dotenv()
+        self.screenshot_dir = (
+            Path(screenshot_dir).expanduser().resolve()
+            if screenshot_dir is not None
+            else (
+                Path(os.getenv("SCREENSHOT_DIR", "")).expanduser().resolve()
+                if os.getenv("SCREENSHOT_DIR")
+                else None
+            )
+        )
+
+    def _latest_image(self) -> Optional[Path]:
+        """Return the most recent PNG screenshot from the configured directory."""
+
+        if not self.screenshot_dir or not self.screenshot_dir.exists():
+            return None
+        candidates = sorted(
+            self.screenshot_dir.glob("*.png"),
+            key=lambda item: item.stat().st_mtime,
+            reverse=True,
+        )
+        return candidates[0] if candidates else None
+
+    def analyze(
+        self,
+        path: Optional[str] = None,
+        interval: Optional[str] = None,
+        model_type: Optional[str] = None,
+        model_name: Optional[str] = None,
+    ) -> ChartAnalysis:
+        """Run the Market Cipher analysis for the provided or latest screenshot."""
+
+        target_path = path or (self._latest_image().as_posix() if self._latest_image() else None)
+        if not target_path:
+            raise FileNotFoundError("No screenshot available for analysis")
+        return analyze_chart_image(
+            path=target_path,
+            interval=interval,
+            model_type=model_type,
+            model_name=model_name,
+        )
+
+
+__all__ = ["ChartAnalysis", "analyze_chart_image", "ChartAnalysisAgent"]

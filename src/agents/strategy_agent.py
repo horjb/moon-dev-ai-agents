@@ -1,282 +1,362 @@
-"""
-🌙 Moon Dev's Strategy Agent
-Handles all strategy-based trading decisions
-"""
+"""Decision engine for Market Cipher B strategies A and B."""
 
-from src.config import *
-import json
-from termcolor import cprint
-import anthropic
-import os
-import importlib
-import inspect
-import time
-from src import nice_funcs as n
+from __future__ import annotations
 
-# 🎯 Strategy Evaluation Prompt
-STRATEGY_EVAL_PROMPT = """
-You are Moon Dev's Strategy Validation Assistant 🌙
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Dict, List, Optional
 
-Analyze the following strategy signals and validate their recommendations:
+from .chartanalysis_agent import ChartAnalysis
 
-Strategy Signals:
-{strategy_signals}
+try:
+    from typing import Literal
+except ImportError:  # pragma: no cover
+    from typing_extensions import Literal
 
-Market Context:
-{market_data}
+DecisionLiteral = Literal["LONG", "SHORT", "HOLD"]
+ConfidenceLiteral = Literal["low", "medium", "high"]
+StrategyLiteral = Literal["A", "B"]
+BiasLiteral = Literal["long", "short", "neutral"]
 
-Your task:
-1. Evaluate each strategy signal's reasoning
-2. Check if signals align with current market conditions
-3. Look for confirmation/contradiction between different strategies
-4. Consider risk factors
 
-Respond in this format:
-1. First line: EXECUTE or REJECT for each signal (e.g., "EXECUTE signal_1, REJECT signal_2")
-2. Then explain your reasoning:
-   - Signal analysis
-   - Market alignment
-   - Risk assessment
-   - Confidence in each decision (0-100%)
+@dataclass
+class StrategyScore:
+    """Container for strategy evaluation results."""
 
-Remember:
-- Moon Dev prioritizes risk management! 🛡️
-- Multiple confirming signals increase confidence
-- Contradicting signals require deeper analysis
-- Better to reject a signal than risk a bad trade
-"""
+    direction: Optional[DecisionLiteral]
+    score: int
+    strategy: StrategyLiteral
+    details: str = ""
+
 
 class StrategyAgent:
-    def __init__(self):
-        """Initialize the Strategy Agent"""
-        self.enabled_strategies = []
-        self.client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_KEY"))
-        
-        if ENABLE_STRATEGIES:
-            try:
-                # Import strategies directly
-                from src.strategies.custom.example_strategy import ExampleStrategy
-                from src.strategies.custom.private_my_strategy import MyStrategy
-                
-                # Initialize strategies
-                self.enabled_strategies.extend([
-                    ExampleStrategy(),
-                    MyStrategy()
-                ])
-                
-                print(f"✅ Loaded {len(self.enabled_strategies)} strategies!")
-                for strategy in self.enabled_strategies:
-                    print(f"  • {strategy.name}")
-                    
-            except Exception as e:
-                print(f"⚠️ Error loading strategies: {e}")
-        else:
-            print("🤖 Strategy Agent is disabled in config.py")
-        
-        print(f"🤖 Moon Dev's Strategy Agent initialized with {len(self.enabled_strategies)} strategies!")
+    """Evaluate Market Cipher B analyses across multiple timeframes."""
 
-    def evaluate_signals(self, signals, market_data):
-        """Have LLM evaluate strategy signals"""
-        try:
-            if not signals:
-                return None
-                
-            # Format signals for prompt
-            signals_str = json.dumps(signals, indent=2)
-            
-            message = self.client.messages.create(
-                model=AI_MODEL,
-                max_tokens=AI_MAX_TOKENS,
-                temperature=AI_TEMPERATURE,
-                messages=[{
-                    "role": "user",
-                    "content": STRATEGY_EVAL_PROMPT.format(
-                        strategy_signals=signals_str,
-                        market_data=market_data
-                    )
-                }]
+    def __init__(self, hold_threshold: int = 5) -> None:
+        """Create a strategy agent with an optional score threshold."""
+
+        self.hold_threshold = hold_threshold
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def decide(self, analyses: List[ChartAnalysis]) -> Dict[str, object]:
+        """Return a trading decision from a bundle of chart analyses."""
+
+        mapping = _map_by_interval(analyses)
+        missing = _missing_intervals(mapping)
+        if missing:
+            return _hold_response(f"Missing intervals: {', '.join(sorted(missing))}")
+
+        analysis_1d = mapping["1d"]
+        analysis_4h = mapping["4h"]
+        analysis_1h = mapping["1h"]
+        analysis_15m = mapping["15m"]
+
+        if _is_stale(analysis_1d, analysis_4h, analysis_1h, analysis_15m):
+            return _hold_response("One or more analyses are stale (>30 minutes)")
+
+        if any(analysis.has_unknown_fields() for analysis in analyses):
+            return _hold_response("Vision output contains unknown fields")
+
+        bias = _determine_bias(analysis_1d, analysis_4h)
+
+        strategy_a = _evaluate_strategy_a(bias, analysis_1h, analysis_15m)
+        strategy_b = _evaluate_strategy_b(bias, analysis_1d, analysis_4h, analysis_1h, analysis_15m)
+
+        chosen = _choose_strategy(strategy_a, strategy_b, self.hold_threshold)
+        if not chosen:
+            return _hold_response("No strategy reached the activation threshold")
+
+        decision = chosen.direction or "HOLD"
+        score_a = strategy_a.score
+        score_b = strategy_b.score
+
+        confidence = _confidence_from_score(max(score_a, score_b))
+        reason = _build_reason(decision, chosen, strategy_a, strategy_b, bias)
+
+        payload: Dict[str, object] = {
+            "decision": decision,
+            "confidence": confidence,
+            "reason": reason,
+            "chosen_strategy": chosen.strategy,
+            "scores": {"A": score_a, "B": score_b},
+        }
+        payload.update(_risk_template(decision, analysis_15m, analysis_1h))
+        return payload
+
+
+def decide(analyses: List[ChartAnalysis]) -> Dict[str, object]:
+    """Module-level helper mirroring :meth:`StrategyAgent.decide`."""
+
+    return StrategyAgent().decide(analyses)
+
+
+# ----------------------------------------------------------------------
+# Helpers
+# ----------------------------------------------------------------------
+
+
+def _map_by_interval(analyses: List[ChartAnalysis]) -> Dict[str, ChartAnalysis]:
+    mapping: Dict[str, ChartAnalysis] = {}
+    for analysis in analyses:
+        mapping[analysis.interval] = analysis
+    return mapping
+
+
+def _missing_intervals(mapping: Dict[str, ChartAnalysis]) -> List[str]:
+    expected = {"1d", "4h", "1h", "15m"}
+    return [interval for interval in expected if interval not in mapping]
+
+
+def _is_stale(*analyses: ChartAnalysis) -> bool:
+    now = datetime.utcnow()
+    for analysis in analyses:
+        if analysis.captured_at and now - analysis.captured_at > timedelta(minutes=30):
+            return True
+    return False
+
+
+def _determine_bias(analysis_1d: ChartAnalysis, analysis_4h: ChartAnalysis) -> BiasLiteral:
+    long_condition = (
+        analysis_1d.money_flow.color == "green"
+        and analysis_4h.money_flow.color == "green"
+        and (
+            analysis_1d.vwap.pos == "above"
+            or analysis_1d.vwap.slope == "up"
+            or analysis_4h.vwap.pos == "above"
+            or analysis_4h.vwap.slope == "up"
+        )
+        and analysis_1d.bar_bias != "red"
+        and analysis_4h.bar_bias != "red"
+    )
+
+    short_condition = (
+        analysis_1d.money_flow.color == "red"
+        and analysis_4h.money_flow.color == "red"
+        and (
+            analysis_1d.vwap.pos == "below"
+            or analysis_1d.vwap.slope == "down"
+            or analysis_4h.vwap.pos == "below"
+            or analysis_4h.vwap.slope == "down"
+        )
+        and analysis_1d.bar_bias != "green"
+        and analysis_4h.bar_bias != "green"
+    )
+
+    if long_condition:
+        return "long"
+    if short_condition:
+        return "short"
+    return "neutral"
+
+
+def _evaluate_strategy_a(
+    bias: BiasLiteral, analysis_1h: ChartAnalysis, analysis_15m: ChartAnalysis
+) -> StrategyScore:
+    divergence = analysis_15m.divergence
+    direction: Optional[DecisionLiteral] = None
+
+    long_candidate = (
+        divergence == "bullish"
+        and analysis_15m.div_strength != "weak"
+        and (
+            analysis_15m.momentum.trigger_dot == "buy"
+            or (
+                analysis_15m.momentum.extreme_touch == "below_-60"
+                and analysis_15m.momentum.state == "rising"
             )
-            
-            response = message.content
-            if isinstance(response, list):
-                response = response[0].text if hasattr(response[0], 'text') else str(response[0])
-            
-            # Parse response
-            lines = response.split('\n')
-            decisions = lines[0].strip().split(',')
-            reasoning = '\n'.join(lines[1:])
-            
-            print("🤖 Strategy Evaluation:")
-            print(f"Decisions: {decisions}")
-            print(f"Reasoning: {reasoning}")
-            
-            return {
-                'decisions': decisions,
-                'reasoning': reasoning
-            }
-            
-        except Exception as e:
-            print(f"❌ Error evaluating signals: {e}")
-            return None
+        )
+        and (
+            analysis_1h.money_flow.color == "green"
+            or analysis_1h.vwap.slope == "up"
+        )
+    )
 
-    def get_signals(self, token):
-        """Get and evaluate signals from all enabled strategies"""
-        try:
-            # 1. Collect signals from all strategies
-            signals = []
-            print(f"\n🔍 Analyzing {token} with {len(self.enabled_strategies)} strategies...")
-            
-            for strategy in self.enabled_strategies:
-                signal = strategy.generate_signals()
-                if signal and signal['token'] == token:
-                    signals.append({
-                        'token': signal['token'],
-                        'strategy_name': strategy.name,
-                        'signal': signal['signal'],
-                        'direction': signal['direction'],
-                        'metadata': signal.get('metadata', {})
-                    })
-            
-            if not signals:
-                print(f"ℹ️ No strategy signals for {token}")
-                return []
-            
-            print(f"\n📊 Raw Strategy Signals for {token}:")
-            for signal in signals:
-                print(f"  • {signal['strategy_name']}: {signal['direction']} ({signal['signal']}) for {signal['token']}")
-            
-            # 2. Get market data for context
-            try:
-                from src.data.ohlcv_collector import collect_token_data
-                market_data = collect_token_data(token)
-            except Exception as e:
-                print(f"⚠️ Could not get market data: {e}")
-                market_data = {}
-            
-            # 3. Have LLM evaluate the signals
-            print("\n🤖 Getting LLM evaluation of signals...")
-            evaluation = self.evaluate_signals(signals, market_data)
-            
-            if not evaluation:
-                print("❌ Failed to get LLM evaluation")
-                return []
-            
-            # 4. Filter signals based on LLM decisions
-            approved_signals = []
-            for signal, decision in zip(signals, evaluation['decisions']):
-                if "EXECUTE" in decision.upper():
-                    print(f"✅ LLM approved {signal['strategy_name']}'s {signal['direction']} signal")
-                    approved_signals.append(signal)
-                else:
-                    print(f"❌ LLM rejected {signal['strategy_name']}'s {signal['direction']} signal")
-            
-            # 5. Print final approved signals
-            if approved_signals:
-                print(f"\n🎯 Final Approved Signals for {token}:")
-                for signal in approved_signals:
-                    print(f"  • {signal['strategy_name']}: {signal['direction']} ({signal['signal']})")
-                
-                # 6. Execute approved signals
-                print("\n💫 Executing approved strategy signals...")
-                self.execute_strategy_signals(approved_signals)
-            else:
-                print(f"\n⚠️ No signals approved by LLM for {token}")
-            
-            return approved_signals
-            
-        except Exception as e:
-            print(f"❌ Error getting strategy signals: {e}")
-            return []
+    short_candidate = (
+        divergence == "bearish"
+        and analysis_15m.div_strength != "weak"
+        and (
+            analysis_15m.momentum.trigger_dot == "sell"
+            or (
+                analysis_15m.momentum.extreme_touch == "above_+60"
+                and analysis_15m.momentum.state == "falling"
+            )
+        )
+        and (
+            analysis_1h.money_flow.color == "red"
+            or analysis_1h.vwap.slope == "down"
+        )
+    )
 
-    def combine_with_portfolio(self, signals, current_portfolio):
-        """Combine strategy signals with current portfolio state"""
-        try:
-            final_allocations = current_portfolio.copy()
-            
-            for signal in signals:
-                token = signal['token']
-                strength = signal['signal']
-                direction = signal['direction']
-                
-                if direction == 'BUY' and strength >= STRATEGY_MIN_CONFIDENCE:
-                    print(f"🔵 Buy signal for {token} (strength: {strength})")
-                    max_position = usd_size * (MAX_POSITION_PERCENTAGE / 100)
-                    allocation = max_position * strength
-                    final_allocations[token] = allocation
-                elif direction == 'SELL' and strength >= STRATEGY_MIN_CONFIDENCE:
-                    print(f"🔴 Sell signal for {token} (strength: {strength})")
-                    final_allocations[token] = 0
-            
-            return final_allocations
-            
-        except Exception as e:
-            print(f"❌ Error combining signals: {e}")
-            return None 
+    if long_candidate:
+        direction = "LONG"
+    elif short_candidate:
+        direction = "SHORT"
 
-    def execute_strategy_signals(self, approved_signals):
-        """Execute trades based on approved strategy signals"""
-        try:
-            if not approved_signals:
-                print("⚠️ No approved signals to execute")
-                return
+    if not direction:
+        return StrategyScore(direction=None, score=0, strategy="A", details="Strategy A inactive")
 
-            print("\n🚀 Moon Dev executing strategy signals...")
-            print(f"📝 Received {len(approved_signals)} signals to execute")
-            
-            for signal in approved_signals:
-                try:
-                    print(f"\n🔍 Processing signal: {signal}")  # Debug output
-                    
-                    token = signal.get('token')
-                    if not token:
-                        print("❌ Missing token in signal")
-                        print(f"Signal data: {signal}")
-                        continue
-                        
-                    strength = signal.get('signal', 0)
-                    direction = signal.get('direction', 'NOTHING')
-                    
-                    # Skip USDC and other excluded tokens
-                    if token in EXCLUDED_TOKENS:
-                        print(f"💵 Skipping {token} (excluded token)")
-                        continue
-                    
-                    print(f"\n🎯 Processing signal for {token}...")
-                    
-                    # Calculate position size based on signal strength
-                    max_position = usd_size * (MAX_POSITION_PERCENTAGE / 100)
-                    target_size = max_position * strength
-                    
-                    # Get current position value
-                    current_position = n.get_token_balance_usd(token)
-                    
-                    print(f"📊 Signal strength: {strength}")
-                    print(f"🎯 Target position: ${target_size:.2f} USD")
-                    print(f"📈 Current position: ${current_position:.2f} USD")
-                    
-                    if direction == 'BUY':
-                        if current_position < target_size:
-                            print(f"✨ Executing BUY for {token}")
-                            n.ai_entry(token, target_size)
-                            print(f"✅ Entry complete for {token}")
-                        else:
-                            print(f"⏸️ Position already at or above target size")
-                            
-                    elif direction == 'SELL':
-                        if current_position > 0:
-                            print(f"📉 Executing SELL for {token}")
-                            n.chunk_kill(token, max_usd_order_size, slippage)
-                            print(f"✅ Exit complete for {token}")
-                        else:
-                            print(f"⏸️ No position to sell")
-                    
-                    time.sleep(2)  # Small delay between trades
-                    
-                except Exception as e:
-                    print(f"❌ Error processing signal: {str(e)}")
-                    print(f"Signal data: {signal}")
-                    continue
-                
-        except Exception as e:
-            print(f"❌ Error executing strategy signals: {str(e)}")
-            print("🔧 Moon Dev suggests checking the logs and trying again!") 
+    score = 0
+
+    if bias == "long" and direction == "LONG":
+        score += 2
+    elif bias == "short" and direction == "SHORT":
+        score += 2
+    elif bias != "neutral":
+        score -= 2
+
+    strength_bonus = {"weak": 0, "medium": 1, "strong": 2}
+    score += strength_bonus.get(analysis_15m.div_strength, 0)
+
+    if direction == "LONG" and analysis_15m.momentum.trigger_dot == "buy":
+        score += 1
+    if direction == "SHORT" and analysis_15m.momentum.trigger_dot == "sell":
+        score += 1
+
+    if direction == "LONG" and analysis_15m.momentum.extreme_touch == "below_-60":
+        score += 1
+    if direction == "SHORT" and analysis_15m.momentum.extreme_touch == "above_+60":
+        score += 1
+
+    if direction == "LONG" and analysis_15m.money_flow.slope != "falling":
+        score += 1
+    if direction == "SHORT" and analysis_15m.money_flow.slope != "rising":
+        score += 1
+
+    if direction == "LONG" and analysis_15m.vwap.slope != "down":
+        score += 1
+    if direction == "SHORT" and analysis_15m.vwap.slope != "up":
+        score += 1
+
+    return StrategyScore(direction=direction, score=score, strategy="A", details="Divergence + trigger")
+
+
+def _evaluate_strategy_b(
+    bias: BiasLiteral,
+    analysis_1d: ChartAnalysis,
+    analysis_4h: ChartAnalysis,
+    analysis_1h: ChartAnalysis,
+    analysis_15m: ChartAnalysis,
+) -> StrategyScore:
+    if bias == "neutral":
+        return StrategyScore(direction=None, score=0, strategy="B", details="Strategy B inactive (neutral bias)")
+
+    direction: DecisionLiteral = "LONG" if bias == "long" else "SHORT"
+    score = 0
+
+    if bias != "neutral":
+        score += 3
+
+    if (bias == "long" and analysis_1h.money_flow.color == "green") or (
+        bias == "short" and analysis_1h.money_flow.color == "red"
+    ):
+        score += 2
+
+    if (bias == "long" and analysis_1h.vwap.slope == "up") or (
+        bias == "short" and analysis_1h.vwap.slope == "down"
+    ):
+        score += 2
+
+    recapture = _is_vwap_recapture(bias, analysis_15m)
+    if recapture:
+        score += 3
+
+    if (bias == "long" and analysis_15m.money_flow.slope == "rising") or (
+        bias == "short" and analysis_15m.money_flow.slope == "falling"
+    ):
+        score += 1
+
+    if (bias == "long" and analysis_15m.momentum.trigger_dot == "buy") or (
+        bias == "short" and analysis_15m.momentum.trigger_dot == "sell"
+    ):
+        score += 1
+
+    return StrategyScore(direction=direction, score=score, strategy="B", details="VWAP re-capture + regime")
+
+
+def _is_vwap_recapture(bias: BiasLiteral, analysis_15m: ChartAnalysis) -> bool:
+    if bias == "long":
+        return analysis_15m.vwap.pos in {"below", "near_zero"} and analysis_15m.vwap.slope == "up"
+    if bias == "short":
+        return analysis_15m.vwap.pos in {"above", "near_zero"} and analysis_15m.vwap.slope == "down"
+    return False
+
+
+def _choose_strategy(
+    strategy_a: StrategyScore,
+    strategy_b: StrategyScore,
+    threshold: int,
+) -> Optional[StrategyScore]:
+    viable = [
+        strategy
+        for strategy in (strategy_a, strategy_b)
+        if strategy.direction and strategy.score >= threshold
+    ]
+
+    if not viable:
+        return None
+
+    viable.sort(key=lambda item: item.score, reverse=True)
+    return viable[0]
+
+
+def _confidence_from_score(score: int) -> ConfidenceLiteral:
+    if score >= 8:
+        return "high"
+    if score >= 6:
+        return "medium"
+    return "low"
+
+
+def _build_reason(
+    decision: DecisionLiteral,
+    chosen: StrategyScore,
+    strategy_a: StrategyScore,
+    strategy_b: StrategyScore,
+    bias: BiasLiteral,
+) -> str:
+    parts = [
+        f"Bias: {bias}",
+        f"Strategy A score={strategy_a.score}",
+        f"Strategy B score={strategy_b.score}",
+        f"Decision: {decision}",
+    ]
+    if chosen.strategy == "A":
+        parts.append("Strategy A (divergence + trigger) selected")
+    elif chosen.strategy == "B":
+        parts.append("Strategy B (VWAP re-capture) selected")
+    return "; ".join(parts)
+
+
+def _risk_template(
+    decision: DecisionLiteral,
+    analysis_15m: ChartAnalysis,
+    analysis_1h: ChartAnalysis,
+) -> Dict[str, object]:
+    if decision == "HOLD":
+        return {}
+
+    return {
+        "risk": {
+            "sl": "15m swing ± ATR(14)*1.5",
+            "tp1": "RR 1.3",
+            "tp1_size": 0.5,
+            "tp2": "1h key level / RR 2.0+",
+            "trailing": "Flip on 15m VWAP slope reversal",
+        }
+    }
+
+
+def _hold_response(reason: str) -> Dict[str, object]:
+    return {
+        "decision": "HOLD",
+        "confidence": "low",
+        "reason": reason,
+        "chosen_strategy": "A",
+        "scores": {"A": 0, "B": 0},
+    }
+
+
+__all__ = ["StrategyAgent", "decide"]
